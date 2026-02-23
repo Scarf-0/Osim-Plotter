@@ -1391,8 +1391,31 @@ class OpenSimEditor(QMainWindow):
         
         root.setExpanded(True)
 
-    def unload_file(self, item, filepath):
-        """Remove a file from UI and memory (and update groups)."""
+    def _unload_file_internal(self, filepath):
+        """Remove a file from UI and memory (and update groups) without confirmation."""
+        if filepath in self.files:
+            del self.files[filepath]
+        self.file_workspace.pop(filepath, None)
+
+        item = self._find_file_item(filepath)
+        if item:
+            parent = item.parent()
+            if parent:
+                parent.removeChild(item)
+            else:
+                tree = item.treeWidget()
+                if tree:
+                    idx = tree.indexOfTopLevelItem(item)
+                    if idx != -1:
+                        tree.takeTopLevelItem(idx)
+
+        self._remove_file_from_group(filepath)
+
+        for i in range(self.tab_widget.count()):
+            tab = self.tab_widget.widget(i)
+            tab.checked_items = {x for x in tab.checked_items if x[0] != filepath}
+
+    def unload_file(self, filepath):
         res = QMessageBox.question(
             self,
             "Remove",
@@ -1402,25 +1425,30 @@ class OpenSimEditor(QMainWindow):
         if res != QMessageBox.StandardButton.Yes:
             return
 
-        if filepath in self.files:
-            del self.files[filepath]
-        self.file_workspace.pop(filepath, None)
+        self._unload_file_internal(filepath)
+        self.trigger_plot_update()
 
-        parent = item.parent()
-        if parent:
-            parent.removeChild(item)
-        else:
-            tree = item.treeWidget()
-            if tree:
-                idx = tree.indexOfTopLevelItem(item)
-                if idx != -1:
-                    tree.takeTopLevelItem(idx)
+    def unload_files(self, filepaths):
+        targets = []
+        seen = set()
+        for fp in filepaths:
+            if fp and fp not in seen and fp in self.files:
+                seen.add(fp)
+                targets.append(fp)
+        if not targets:
+            return
 
-        self._remove_file_from_group(filepath)
+        res = QMessageBox.question(
+            self,
+            "Remove Files",
+            f"Remove {len(targets)} selected files?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
 
-        for i in range(self.tab_widget.count()):
-            tab = self.tab_widget.widget(i)
-            tab.checked_items = {x for x in tab.checked_items if x[0] != filepath}
+        for fp in targets:
+            self._unload_file_internal(fp)
 
         self.trigger_plot_update()
 
@@ -1567,7 +1595,7 @@ class OpenSimEditor(QMainWindow):
                 menu.addAction(
                     self.style().standardIcon(QStyle.StandardPixmap.SP_DialogCloseButton),
                     "Unload",
-                    lambda: self.unload_file(item, path),
+                    lambda: self.unload_file(path),
                 )
 
             elif kind == "col":
@@ -1583,6 +1611,12 @@ class OpenSimEditor(QMainWindow):
                 menu.addAction("Normalize...", lambda: self.dlg_normalize_files(file_paths))
                 if any(p in self.files and self.files[p].is_normalized for p in file_paths):
                     menu.addAction("Remove Normalization", lambda: self.dlg_denormalize_files(file_paths))
+                menu.addSeparator()
+                menu.addAction(
+                    self.style().standardIcon(QStyle.StandardPixmap.SP_DialogCloseButton),
+                    f"Unload {len(set(file_paths))} Files",
+                    lambda: self.unload_files(file_paths),
+                )
 
             if col_items:
                 menu.addAction(f"Delete {len(col_items)} Columns", lambda: self.del_items(col_items))
