@@ -12,7 +12,8 @@ from PyQt6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QSplitter, QFileDialog, QMenu, 
     QInputDialog, QDialog, QLabel, QLineEdit, QDialogButtonBox, 
     QFormLayout, QCheckBox, QMessageBox, QAbstractItemView, QToolBar,
-    QStyle, QTabWidget, QTabBar, QColorDialog, QPushButton, QGroupBox
+    QStyle, QTabWidget, QTabBar, QColorDialog, QPushButton, QGroupBox,
+    QTableWidget, QTableWidgetItem, QHeaderView
 )
 from PyQt6.QtCore import Qt, QTimer, QSize
 from PyQt6.QtGui import QAction, QKeySequence, QIcon, QColor
@@ -212,6 +213,17 @@ class PlotTab(QWidget):
         self.chk_show_sd = QCheckBox("Show SD band (avg)")
         ctrl_layout.addWidget(self.chk_align_zero)
         ctrl_layout.addWidget(self.chk_show_sd)
+        ctrl_layout.addSpacing(10)
+        ctrl_layout.addWidget(QLabel("Start:"))
+        self.ed_range_start = QLineEdit()
+        self.ed_range_start.setPlaceholderText("e.g. 0")
+        self.ed_range_start.setFixedWidth(80)
+        ctrl_layout.addWidget(self.ed_range_start)
+        ctrl_layout.addWidget(QLabel("End:"))
+        self.ed_range_end = QLineEdit()
+        self.ed_range_end.setPlaceholderText("e.g. 1.0")
+        self.ed_range_end.setFixedWidth(80)
+        ctrl_layout.addWidget(self.ed_range_end)
         ctrl_layout.addStretch()
 
         self.layout.addWidget(self.toolbar)
@@ -220,6 +232,7 @@ class PlotTab(QWidget):
 
         # Per-tab checked columns and plot styles
         self.checked_items = set()
+        self.checked_events = set()
         # key -> {"label": str|None, "color": str|None}
         self.series_styles = {}
         # Matplotlib artist -> series key
@@ -266,6 +279,10 @@ class OpenSimEditor(QMainWindow):
         self.groups = {}  # group_id -> {"name": str, "files": [filepath, ...]}
         self.file_group = {}  # filepath -> group_id
         self.next_group_id = 1
+
+        # Events per file
+        self.file_events = {}  # filepath -> list of event sets
+        self.next_event_id = 1
 
         # Workspaces
         self.workspaces = {}
@@ -351,6 +368,8 @@ class OpenSimEditor(QMainWindow):
         tab.chk_align_zero.stateChanged.connect(self.trigger_plot_update)
         tab.chk_show_sd.stateChanged.connect(self.trigger_plot_update)
         tab.canvas.mpl_connect("pick_event", self.on_plot_pick)
+        tab.ed_range_start.editingFinished.connect(self.trigger_plot_update)
+        tab.ed_range_end.editingFinished.connect(self.trigger_plot_update)
         
         idx = self.tab_widget.addTab(tab, f"Plot {self.tab_widget.count() + 1}")
         self.tab_widget.setCurrentIndex(idx)
@@ -370,14 +389,16 @@ class OpenSimEditor(QMainWindow):
 
         # 暂停信号，防止 update_tree_visuals 触发 itemChanged 导致数据死循环
         self.is_updating_tree = True
-        self.update_tree_visuals(current_tab.checked_items)
+        self.update_tree_visuals(current_tab.checked_items, current_tab.checked_events)
         self.is_updating_tree = False
         
         # 刷新状态栏
         self.statusBar().showMessage(f"Switched to {self.tab_widget.tabText(index)}")
 
-    def update_tree_visuals(self, checked_set):
+    def update_tree_visuals(self, checked_set, checked_events=None):
         """Sync tree checkboxes from checked_set (set of (filepath, col))."""
+        if checked_events is None:
+            checked_events = set()
         def update_file_item(file_item, filepath):
             all_checked = True
             any_checked = False
@@ -401,6 +422,18 @@ class OpenSimEditor(QMainWindow):
                     file_item.setCheckState(0, Qt.CheckState.PartiallyChecked)
                 else:
                     file_item.setCheckState(0, Qt.CheckState.Unchecked)
+
+            # Sync event items
+            for j in range(file_item.childCount()):
+                evt_item = file_item.child(j)
+                if self._item_kind(evt_item) != "event":
+                    continue
+                _, evt_id = self._item_event_data(evt_item)
+                key = (filepath, evt_id)
+                if key in checked_events:
+                    evt_item.setCheckState(0, Qt.CheckState.Checked)
+                else:
+                    evt_item.setCheckState(0, Qt.CheckState.Unchecked)
 
         for file_item, filepath, _ in self._iter_file_items():
             update_file_item(file_item, filepath)
@@ -452,7 +485,7 @@ class OpenSimEditor(QMainWindow):
         if not current_tab:
             return
         self.is_updating_tree = True
-        self.update_tree_visuals(current_tab.checked_items)
+        self.update_tree_visuals(current_tab.checked_items, current_tab.checked_events)
         self.is_updating_tree = False
 
     def _rebuild_checked_items(self, tab):
@@ -460,6 +493,10 @@ class OpenSimEditor(QMainWindow):
         for col_item, filepath, col in self._iter_column_items():
             if col_item.checkState(0) == Qt.CheckState.Checked:
                 tab.checked_items.add((filepath, col))
+        tab.checked_events.clear()
+        for evt_item, filepath, evt_id in self._iter_event_items():
+            if evt_item.checkState(0) == Qt.CheckState.Checked:
+                tab.checked_events.add((filepath, evt_id))
 
     def _push_undo_for_files(self, filepaths):
         fps = [fp for fp in filepaths if fp in self.files]
@@ -505,7 +542,7 @@ class OpenSimEditor(QMainWindow):
     def _item_kind(self, item):
         data = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(data, tuple) and data:
-            if data[0] in ("group", "file", "col"):
+            if data[0] in ("group", "file", "col", "event"):
                 return data[0]
         return None
 
@@ -524,6 +561,12 @@ class OpenSimEditor(QMainWindow):
     def _item_col_data(self, item):
         data = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(data, tuple) and len(data) >= 3 and data[0] == "col":
+            return data[1], data[2]
+        return None, None
+
+    def _item_event_data(self, item):
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(data, tuple) and len(data) >= 3 and data[0] == "event":
             return data[1], data[2]
         return None, None
 
@@ -562,6 +605,14 @@ class OpenSimEditor(QMainWindow):
                     _, col = self._item_col_data(col_item)
                     yield col_item, filepath, col
 
+    def _iter_event_items(self):
+        for file_item, filepath, _ in self._iter_file_items():
+            for j in range(file_item.childCount()):
+                evt_item = file_item.child(j)
+                if self._item_kind(evt_item) == "event":
+                    _, evt_id = self._item_event_data(evt_item)
+                    yield evt_item, filepath, evt_id
+
     def _find_file_item(self, filepath):
         for file_item, fp, _ in self._iter_file_items():
             if fp == filepath:
@@ -585,6 +636,7 @@ class OpenSimEditor(QMainWindow):
         tree.setHeaderLabel("Files")
         tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         tree.itemChanged.connect(self.on_tree_item_changed)
+        tree.itemDoubleClicked.connect(self.on_tree_item_double_clicked)
         tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         tree.customContextMenuRequested.connect(lambda pos, t=tree: self.open_context_menu(t, pos))
         box_layout.addWidget(tree)
@@ -930,7 +982,7 @@ class OpenSimEditor(QMainWindow):
 
         # Disallow dragging columns
         for it in dragged:
-            if self._item_kind(it) == "col":
+            if self._item_kind(it) in ("col", "event"):
                 event.ignore()
                 return True
 
@@ -1130,12 +1182,14 @@ class OpenSimEditor(QMainWindow):
         elif kind == "col":
             filepath, col = self._item_col_data(item)
             if filepath and filepath in self.file_group:
-                self._set_group_column_state(
-                    self.file_group[filepath],
-                    col,
-                    item.checkState(0),
-                    exclude_path=filepath,
-                )
+                    self._set_group_column_state(
+                        self.file_group[filepath],
+                        col,
+                        item.checkState(0),
+                        exclude_path=filepath,
+                    )
+        elif kind == "event":
+            pass
 
         self.is_updating_tree = False
 
@@ -1144,9 +1198,22 @@ class OpenSimEditor(QMainWindow):
         for col_item, filepath, col in self._iter_column_items():
             if col_item.checkState(0) == Qt.CheckState.Checked:
                 current_tab.checked_items.add((filepath, col))
+        current_tab.checked_events.clear()
+        for evt_item, filepath, evt_id in self._iter_event_items():
+            if evt_item.checkState(0) == Qt.CheckState.Checked:
+                current_tab.checked_events.add((filepath, evt_id))
 
         self._refresh_tree_checks()
         self.trigger_plot_update()
+
+    def on_tree_item_double_clicked(self, item, column):
+        kind = self._item_kind(item)
+        if kind != "event":
+            return
+        filepath, evt_id = self._item_event_data(item)
+        if not filepath or not evt_id:
+            return
+        self.dlg_edit_event(filepath, evt_id)
 
     def _find_tab_by_canvas(self, canvas):
         for i in range(self.tab_widget.count()):
@@ -1167,6 +1234,91 @@ class OpenSimEditor(QMainWindow):
         else:
             item.setText(0, obj.filename)
             item.setForeground(0, QColor(Qt.GlobalColor.black))
+
+    def _load_event_file(self, path):
+        try:
+            with open(path, "r") as f:
+                lines = f.readlines()
+        except Exception:
+            return None
+
+        header_end_idx = 0
+        for i, line in enumerate(lines):
+            if "endheader" in line.lower():
+                header_end_idx = i + 1
+                break
+            if "event" in line.lower() and "=" not in line:
+                header_end_idx = i
+                break
+
+        try:
+            df = pd.read_csv(path, skiprows=header_end_idx, sep="\t")
+            if df.shape[1] < 2:
+                df = pd.read_csv(path, skiprows=header_end_idx, delim_whitespace=True)
+        except Exception:
+            return None
+
+        if df is None or df.shape[1] < 2:
+            return None
+
+        cols = list(df.columns)
+        lower = [c.lower() for c in cols]
+        label_col = None
+        time_col = None
+        for i, c in enumerate(lower):
+            if "label" in c:
+                label_col = cols[i]
+            if "time" in c:
+                time_col = cols[i]
+        if label_col is None:
+            label_col = cols[0]
+        if time_col is None:
+            time_col = cols[1] if len(cols) > 1 else cols[0]
+
+        out = df[[label_col, time_col]].copy()
+        out.columns = ["eventlabel", "eventtime"]
+        out["eventlabel"] = out["eventlabel"].astype(str)
+        out["eventtime"] = pd.to_numeric(out["eventtime"], errors="coerce")
+        out = out.dropna(subset=["eventtime"])
+        return out
+
+    def _assign_event_colors(self, labels, existing=None):
+        palette = [
+            "#E53935", "#1E88E5", "#43A047", "#FB8C00",
+            "#8E24AA", "#00ACC1", "#FDD835", "#6D4C41",
+            "#3949AB", "#D81B60",
+        ]
+        colors = {}
+        if existing:
+            for k, v in existing.items():
+                colors[k] = v
+        idx = 0
+        for label in labels:
+            if label in colors:
+                continue
+            colors[label] = palette[idx % len(palette)]
+            idx += 1
+        return colors
+
+    def _find_event_set(self, filepath, evt_id):
+        for evt in self.file_events.get(filepath, []):
+            if evt.get("id") == evt_id:
+                return evt
+        return None
+
+    def _add_event_item(self, file_item, filepath, evt):
+        item = QTreeWidgetItem(file_item)
+        item.setText(0, f"Event: {evt.get('name', 'events')}")
+        item.setData(0, Qt.ItemDataRole.UserRole, ("event", filepath, evt.get("id")))
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsSelectable)
+        item.setCheckState(0, Qt.CheckState.Unchecked)
+        return item
+
+    def _build_event_items(self, file_item, filepath, current_tab=None):
+        for evt in self.file_events.get(filepath, []):
+            item = self._add_event_item(file_item, filepath, evt)
+            if current_tab and (filepath, evt.get("id")) in current_tab.checked_events:
+                item.setCheckState(0, Qt.CheckState.Checked)
 
     def on_plot_pick(self, event):
         tab = self._find_tab_by_canvas(event.canvas)
@@ -1209,6 +1361,24 @@ class OpenSimEditor(QMainWindow):
         align = tab.chk_align_zero.isChecked()
         show_sd = tab.chk_show_sd.isChecked()
         max_norm_points = None
+        range_start = None
+        range_end = None
+
+        def _parse_range(text):
+            if text is None:
+                return None
+            text = text.strip()
+            if not text:
+                return None
+            try:
+                return float(text)
+            except Exception:
+                return None
+
+        range_start = _parse_range(tab.ed_range_start.text())
+        range_end = _parse_range(tab.ed_range_end.text())
+        if range_start is not None and range_end is not None and range_start > range_end:
+            range_start, range_end = range_end, range_start
 
         plot_list = list(tab.checked_items)
         seen = set()
@@ -1273,6 +1443,18 @@ class OpenSimEditor(QMainWindow):
                 else:
                     t_ref = t_stack.mean(axis=0)
 
+                if range_start is not None or range_end is not None:
+                    mask = np.ones_like(t_ref, dtype=bool)
+                    if range_start is not None:
+                        mask &= t_ref >= range_start
+                    if range_end is not None:
+                        mask &= t_ref <= range_end
+                    if not np.any(mask):
+                        continue
+                    t_ref = t_ref[mask]
+                    mean = mean[mask]
+                    sd = sd[mask]
+
                 step = 1 if len(t_ref) < 3000 else max(1, len(t_ref) // 2000)
                 t_plot = t_ref[::step]
                 mean_plot = mean[::step]
@@ -1314,6 +1496,17 @@ class OpenSimEditor(QMainWindow):
                     t = np.arange(len(t), dtype=float)
                     max_norm_points = max(max_norm_points or 0, n_points)
 
+                if range_start is not None or range_end is not None:
+                    mask = np.ones_like(t, dtype=bool)
+                    if range_start is not None:
+                        mask &= t >= range_start
+                    if range_end is not None:
+                        mask &= t <= range_end
+                    if not np.any(mask):
+                        continue
+                    t = t[mask]
+                    y = y[mask]
+
                 step = 1 if len(t) < 3000 else max(1, len(t) // 2000)
                 default_label = f"[{obj.filename}] {col}"
                 label, color = get_style(series_key, default_label)
@@ -1323,14 +1516,70 @@ class OpenSimEditor(QMainWindow):
                 tab.artist_to_series[line] = series_key
                 has_plot = True
 
-        if max_norm_points is not None:
+        # Plot events
+        for filepath, evt_id in list(tab.checked_events):
+            evt = self._find_event_set(filepath, evt_id)
+            if not evt:
+                continue
+            obj = self.files.get(filepath)
+            if not obj or obj.data is None:
+                continue
+
+            t_time = obj.data[obj.time_col_name].to_numpy()
+            idx = np.arange(len(t_time), dtype=float)
+            align_zero = align and not obj.is_normalized
+            t0 = t_time[0] if len(t_time) > 0 else 0.0
+            if obj.is_normalized:
+                n_points = obj.normalized_points or len(t_time)
+                max_norm_points = max(max_norm_points or 0, n_points)
+
+            for _, row in evt["data"].iterrows():
+                label = str(row["eventlabel"])
+                t_val = float(row["eventtime"])
+                if obj.is_normalized:
+                    if len(t_time) < 2:
+                        continue
+                    x = np.interp(t_val, t_time, idx)
+                else:
+                    x = t_val - t0 if align_zero else t_val
+
+                if range_start is not None and x < range_start:
+                    continue
+                if range_end is not None and x > range_end:
+                    continue
+
+                color = evt.get("colors", {}).get(label, "#1E88E5")
+                tab.axes.axvline(x, linestyle="--", color=color, linewidth=1.0, alpha=0.9)
+                tab.axes.text(
+                    x,
+                    0.98,
+                    label,
+                    transform=tab.axes.get_xaxis_transform(),
+                    rotation=90,
+                    va="top",
+                    ha="center",
+                    color=color,
+                    fontsize="x-small",
+                )
+                has_plot = True
+
+        if range_start is not None or range_end is not None:
+            if range_start is not None and range_end is not None:
+                tab.axes.set_xlim(range_start, range_end)
+            elif range_start is not None:
+                tab.axes.set_xlim(left=range_start)
+            elif range_end is not None:
+                tab.axes.set_xlim(right=range_end)
+            tab.axes.set_xlabel("Time / Index")
+        elif max_norm_points is not None:
             tab.axes.set_xlabel("Index (normalized points)")
             tab.axes.set_xlim(0, max_norm_points)
         else:
             tab.axes.set_xlabel("Time (s)")
         tab.axes.grid(True, linestyle='--', alpha=0.5)
 
-        if has_plot:
+        handles, labels = tab.axes.get_legend_handles_labels()
+        if handles and labels:
             leg = tab.axes.legend(loc='upper center', bbox_to_anchor=(0.5, -0.15),
                                   fancybox=True, shadow=False, ncol=3, fontsize='small')
             if leg:
@@ -1389,6 +1638,7 @@ class OpenSimEditor(QMainWindow):
             child.setCheckState(0, Qt.CheckState.Unchecked)
             child.setData(0, Qt.ItemDataRole.UserRole, ("col", filepath, col))
         
+        self._build_event_items(root, filepath, current_tab=self.tab_widget.currentWidget())
         root.setExpanded(True)
 
     def _unload_file_internal(self, filepath):
@@ -1396,6 +1646,7 @@ class OpenSimEditor(QMainWindow):
         if filepath in self.files:
             del self.files[filepath]
         self.file_workspace.pop(filepath, None)
+        self.file_events.pop(filepath, None)
 
         item = self._find_file_item(filepath)
         if item:
@@ -1414,6 +1665,7 @@ class OpenSimEditor(QMainWindow):
         for i in range(self.tab_widget.count()):
             tab = self.tab_widget.widget(i)
             tab.checked_items = {x for x in tab.checked_items if x[0] != filepath}
+            tab.checked_events = {x for x in tab.checked_events if x[0] != filepath}
 
     def unload_file(self, filepath):
         res = QMessageBox.question(
@@ -1549,6 +1801,8 @@ class OpenSimEditor(QMainWindow):
             else:
                 child.setCheckState(0, Qt.CheckState.Unchecked)
 
+        self._build_event_items(target, filepath, current_tab=current_tab)
+
         target.setExpanded(is_exp)
         self.is_updating_tree = False
 
@@ -1583,6 +1837,7 @@ class OpenSimEditor(QMainWindow):
                 menu.addAction("Normalize...", lambda: self.dlg_normalize_files([path]))
                 if path and path in self.files and self.files[path].is_normalized:
                     menu.addAction("Remove Normalization", lambda: self.dlg_denormalize_files([path]))
+                menu.addAction("Add Event...", lambda: self.add_event_dialog(path))
                 if path in self.file_group:
                     menu.addAction("Move out of Group", lambda: self.move_out_of_group(path))
                 menu.addSeparator()
@@ -1602,6 +1857,10 @@ class OpenSimEditor(QMainWindow):
                 path, col = self._item_col_data(item)
                 menu.addAction(f"Rename '{col}'", lambda: self.ren_one(item, path, col))
                 menu.addAction(f"Delete '{col}'", lambda: self.del_items([item]))
+
+            elif kind == "event":
+                path, evt_id = self._item_event_data(item)
+                menu.addAction("Edit Events...", lambda: self.dlg_edit_event(path, evt_id))
 
         else:
             file_paths = [self._item_file_path(i) for i in sel if self._item_kind(i) == "file"]
@@ -1789,6 +2048,44 @@ class OpenSimEditor(QMainWindow):
 
         self.trigger_plot_update()
 
+    def add_event_dialog(self, filepath):
+        start_dir = os.path.dirname(filepath) if filepath else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Add Event File",
+            start_dir,
+            "Event Files (*.mot *.sto *.csv *.txt);;All Files (*)",
+        )
+        if not path:
+            return
+        self._add_event_to_file(filepath, path)
+
+    def _add_event_to_file(self, filepath, event_path):
+        if filepath not in self.files:
+            return
+        df = self._load_event_file(event_path)
+        if df is None or df.empty:
+            QMessageBox.warning(self, "Event", "Failed to read event file or file is empty.")
+            return
+
+        evt_id = f"event_{self.next_event_id}"
+        self.next_event_id += 1
+        labels = list(df["eventlabel"].astype(str).unique())
+        colors = self._assign_event_colors(labels, existing=None)
+        evt = {
+            "id": evt_id,
+            "name": os.path.basename(event_path),
+            "data": df,
+            "colors": colors,
+            "path": event_path,
+        }
+        self.file_events.setdefault(filepath, []).append(evt)
+
+        file_item = self._find_file_item(filepath)
+        if file_item:
+            self._add_event_item(file_item, filepath, evt)
+            file_item.setExpanded(True)
+
     def rename_group(self, group_id):
         if not group_id or group_id not in self.groups:
             return
@@ -1879,6 +2176,100 @@ class OpenSimEditor(QMainWindow):
                 tab.series_styles[key] = {"label": label, "color": color}
 
             self.trigger_plot_update()
+
+    def dlg_edit_event(self, filepath, evt_id):
+        evt = self._find_event_set(filepath, evt_id)
+        if not evt:
+            return
+        df = evt.get("data")
+        if df is None or df.empty:
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit Events")
+        dlg.setMinimumWidth(520)
+        layout = QVBoxLayout(dlg)
+
+        table = QTableWidget(len(df), 2)
+        table.setHorizontalHeaderLabels(["eventlabel", "eventtime"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        for i, row in df.iterrows():
+            lab = QTableWidgetItem(str(row["eventlabel"]))
+            t = QTableWidgetItem(str(row["eventtime"]))
+            table.setItem(i, 0, lab)
+            table.setItem(i, 1, t)
+        layout.addWidget(table)
+
+        layout.addWidget(QLabel("Event Colors (per label):"))
+        labels = list(df["eventlabel"].astype(str).unique())
+        colors = evt.get("colors", {})
+        colors = self._assign_event_colors(labels, existing=colors)
+
+        color_table = QTableWidget(len(labels), 2)
+        color_table.setHorizontalHeaderLabels(["label", "color"])
+        color_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        color_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        color_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+
+        def set_color_cell(row, color_str):
+            item = QTableWidgetItem(color_str)
+            item.setForeground(QColor(color_str))
+            color_table.setItem(row, 1, item)
+
+        for i, label in enumerate(labels):
+            color_table.setItem(i, 0, QTableWidgetItem(label))
+            set_color_cell(i, colors.get(label, "#1E88E5"))
+
+        def pick_color(row, _col):
+            label_item = color_table.item(row, 0)
+            if not label_item:
+                return
+            label = label_item.text()
+            cur = colors.get(label, "#1E88E5")
+            c = QColorDialog.getColor(QColor(cur), self, "Pick Color")
+            if c.isValid():
+                colors[label] = c.name()
+                set_color_cell(row, c.name())
+
+        color_table.cellDoubleClicked.connect(pick_color)
+        layout.addWidget(color_table)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addWidget(btns)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        rows = []
+        for r in range(table.rowCount()):
+            lab_item = table.item(r, 0)
+            time_item = table.item(r, 1)
+            if not lab_item or not time_item:
+                continue
+            label = lab_item.text().strip()
+            if not label:
+                continue
+            try:
+                t = float(time_item.text())
+            except Exception:
+                continue
+            rows.append({"eventlabel": label, "eventtime": t})
+
+        if not rows:
+            QMessageBox.warning(self, "Event", "No valid event rows.")
+            return
+
+        new_df = pd.DataFrame(rows)
+        new_labels = list(new_df["eventlabel"].astype(str).unique())
+        new_colors = self._assign_event_colors(new_labels, existing=colors)
+
+        evt["data"] = new_df
+        evt["colors"] = new_colors
+        self.trigger_plot_update()
 
     def dlg_adv_del(self, parent_item, path):
         dlg = QDialog(self)
